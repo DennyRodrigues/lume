@@ -10,7 +10,7 @@ export type LocalPdfExtraction = {
   text: string;
 };
 
-function extractFields(text: string): Omit<LocalPdfExtraction, "report"> {
+function extractFields(text: string): Omit<LocalPdfExtraction, "report" | "text"> {
   const lines = text.split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).filter(Boolean);
   const findLabel = (labels: RegExp) => lines.find(line => labels.test(line))?.replace(/^.*?[:\-]\s*/, "").trim() || "";
   const normalizedText = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();

@@ -43,7 +43,8 @@ submissionRouter.get("/:id/certificate", async (req, res, next) => {
 submissionRouter.delete("/:id", requireRole("ESTUDANTE"), async (req, res, next) => {
   try {
     const user = currentUser(req);
-    const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
+    const activityId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const activity = await prisma.activity.findUnique({ where: { id: activityId } });
     if (!activity || activity.studentId !== user.id) return res.status(404).json({ error: "Atividade não encontrada." });
     if (activity.status !== "EM_ANALISE") return res.status(409).json({ error: "Somente atividades pendentes podem ser excluídas." });
     await prisma.activity.delete({ where: { id: activity.id } });
