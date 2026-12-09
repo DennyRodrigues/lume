@@ -8,7 +8,7 @@ evaluationRouter.get("/", async (_req, res, next) => { try { res.json(await pris
 evaluationRouter.patch("/:id", async (req, res, next) => {
   try {
     const { decision, approvedHours, justification } = req.body as { decision?: string; approvedHours?: number; justification?: string };
-    if (!["APROVADA", "REJEITADA"].includes(decision || "") || !justification?.trim()) return res.status(400).json({ error: "Informe uma decisão e sua justificativa." });
+    if (!["APROVADA", "REJEITADA"].includes(decision || "")) return res.status(400).json({ error: "Informe uma decisão válida." });
     const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
     if (!activity || activity.status !== "EM_ANALISE") return res.status(404).json({ error: "Submissão pendente não encontrada." });
     let accepted: number | null = null;
@@ -21,7 +21,7 @@ evaluationRouter.patch("/:id", async (req, res, next) => {
       accepted = Math.min(permittedHours(activity.modalityId, usedInModality, hours), Math.max(0, REQUIRED_HOURS - usedOverall));
       if (accepted <= 0) return res.status(400).json({ error: "O limite da modalidade ou a carga horária total de 210h já foi atingido." });
     }
-    const updated = await prisma.activity.update({ where: { id: activity.id }, data: { status: decision as "APROVADA" | "REJEITADA", approvedHours: accepted, justification: justification.trim(), reviewedBy: currentUser(req).id } });
+    const updated = await prisma.activity.update({ where: { id: activity.id }, data: { status: decision as "APROVADA" | "REJEITADA", approvedHours: accepted, justification: justification?.trim() || null, reviewedBy: currentUser(req).id } });
     res.json(updated);
   } catch (error) { next(error); }
 });

@@ -2,6 +2,8 @@ import { Router } from "express";
 import multer from "multer";
 import path from "node:path";
 import { mkdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { prisma } from "../../shared/database";
 import { currentUser, requireRole } from "../acesso";
 import { modality } from "../carga-horaria";
@@ -9,14 +11,45 @@ import { analyzeCertificate } from "../verificacao-ia";
 const uploadDir = process.env.UPLOAD_DIR || "uploads";
 mkdirSync(uploadDir, { recursive: true });
 const upload = multer({ dest: uploadDir, limits: { fileSize: 10 * 1024 * 1024 }, fileFilter: (_req, file, cb) => cb(null, ["application/pdf", "image/png", "image/jpeg", "image/webp"].includes(file.mimetype)) });
+function certificateMimeType(bytes: Buffer): { mime: string; extension: string } | null {
+  if (bytes.subarray(0, 5).toString() === "%PDF-") return { mime: "application/pdf", extension: "pdf" };
+  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return { mime: "image/png", extension: "png" };
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { mime: "image/jpeg", extension: "jpg" };
+  if (bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP") return { mime: "image/webp", extension: "webp" };
+  return null;
+}
 export const submissionRouter = Router();
 submissionRouter.get("/", (req, res, next) => { const user = currentUser(req); prisma.activity.findMany({ where: user.role === "COORDENADOR" ? {} : { studentId: user.id }, orderBy: { createdAt: "desc" } }).then(rows => res.json(rows)).catch(next); });
+submissionRouter.post("/analyze", requireRole("ESTUDANTE"), upload.single("certificate"), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "Anexe um PDF ou imagem válido (máximo 10 MB)." });
+    console.info(JSON.stringify({ component: "submission", event: "certificate_received", mimeType: req.file.mimetype, bytes: req.file.size }));
+    const result = await analyzeCertificate({ title: req.body.title, institution: req.body.institution, performedAt: req.body.performedAt, modalityId: req.body.modalityId, declaredHours: Number(req.body.declaredHours) || undefined, filePath: req.file.path, mimeType: req.file.mimetype });
+    console.info(JSON.stringify({ component: "submission", event: "certificate_analysis_finished", mimeType: req.file.mimetype, extractedFields: ["title", "institution", "performedAt", "declaredHours", "modalityId"].filter(field => result[field as keyof typeof result] !== "" && result[field as keyof typeof result] !== null), report: result.report }));
+    res.json(result);
+  } catch (error) { next(error); }
+  finally { if (req.file) await rm(req.file.path, { force: true }).catch(() => undefined); }
+});
 submissionRouter.get("/:id/certificate", async (req, res, next) => {
   try {
     const user = currentUser(req);
     const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
     if (!activity || (user.role !== "COORDENADOR" && activity.studentId !== user.id)) return res.status(404).json({ error: "Certificado não encontrado." });
-    res.sendFile(path.resolve(activity.certificatePath));
+    const certificate = await readFile(path.resolve(activity.certificatePath));
+    const type = certificateMimeType(certificate);
+    if (!type) return res.status(415).json({ error: "Formato do certificado não reconhecido." });
+    res.set({ "Content-Type": type.mime, "Content-Disposition": `inline; filename="certificado.${type.extension}"`, "X-Content-Type-Options": "nosniff" }).send(certificate);
+  } catch (error) { next(error); }
+});
+submissionRouter.delete("/:id", requireRole("ESTUDANTE"), async (req, res, next) => {
+  try {
+    const user = currentUser(req);
+    const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
+    if (!activity || activity.studentId !== user.id) return res.status(404).json({ error: "Atividade não encontrada." });
+    if (activity.status !== "EM_ANALISE") return res.status(409).json({ error: "Somente atividades pendentes podem ser excluídas." });
+    await prisma.activity.delete({ where: { id: activity.id } });
+    await rm(path.resolve(activity.certificatePath), { force: true });
+    res.status(204).end();
   } catch (error) { next(error); }
 });
 submissionRouter.post("/", requireRole("ESTUDANTE"), upload.single("certificate"), async (req, res, next) => {
@@ -25,9 +58,9 @@ submissionRouter.post("/", requireRole("ESTUDANTE"), upload.single("certificate"
     const hours = Number(declaredHours);
     const date = new Date(performedAt);
     if (!title?.trim() || !institution?.trim() || !performedAt || Number.isNaN(date.getTime()) || !modality(modalityId) || !Number.isFinite(hours) || hours <= 0 || !req.file) return res.status(400).json({ error: "Informe todos os dados e anexe PDF ou imagem (máximo 10 MB)." });
-    const activity = await prisma.activity.create({ data: { studentId: currentUser(req).id, title: title.trim(), institution: institution.trim(), performedAt: date, modalityId, declaredHours: hours, certificatePath: req.file.path } });
-    const report = await analyzeCertificate({ title, institution, performedAt, modalityId, declaredHours: hours, filePath: req.file.path, mimeType: req.file.mimetype });
-    const updated = await prisma.activity.update({ where: { id: activity.id }, data: { aiReport: report, aiAnalyzedAt: new Date() } });
+    const suppliedReport = typeof req.body.aiReport === "string" ? req.body.aiReport.slice(0, 5000) : "";
+    const report = suppliedReport || (await analyzeCertificate({ title, institution, performedAt, modalityId, declaredHours: hours, filePath: req.file.path, mimeType: req.file.mimetype })).report;
+    const updated = await prisma.activity.create({ data: { studentId: currentUser(req).id, title: title.trim(), institution: institution.trim(), performedAt: date, modalityId, declaredHours: hours, certificatePath: req.file.path, aiReport: report, aiAnalyzedAt: new Date() } });
     res.status(201).json(updated);
   } catch (error) { next(error); }
 });

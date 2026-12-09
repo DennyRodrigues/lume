@@ -1,11 +1,15 @@
 services:
+  ollama:
+    image: ollama/ollama
+    volumes: ["ollama-data:/root/.ollama"]
+    ports: ["11434:11434"]
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: lume
       POSTGRES_PASSWORD: lume
       POSTGRES_DB: lume
-    ports: ["5432:5432"]
+    ports: ["5433:5432"]
     volumes: ["lume-data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lume -d lume"]
@@ -17,6 +21,9 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://lume:lume@db:5432/lume?schema=public
+      AI_API_URL: http://ollama:11434/api/chat
+      AI_API_KEY: ollama
+      AI_MODEL: gemma3:1b
     ports: ["3000:3000"]
     depends_on:
       db:
@@ -24,3 +31,4 @@ services:
     command: sh -c "npm run db:deploy && npm run start --workspace server"
 volumes:
   lume-data:
+  ollama-data:

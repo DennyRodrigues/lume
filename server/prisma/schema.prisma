@@ -38,3 +38,14 @@ model Activity {
   @@index([studentId, createdAt])
   @@index([status, createdAt])
 }
+
+model User {
+  id String @id @default(cuid())
+  email String @unique
+  displayName String
+  role Role
+  passwordHash String
+  active Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
