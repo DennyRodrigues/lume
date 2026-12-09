@@ -1,13 +1,12 @@
 import { Router } from "express";
 import multer from "multer";
-import path from "node:path";
 import { mkdirSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { rm } from "node:fs/promises";
 import { prisma } from "../../shared/database";
 import { currentUser, requireRole } from "../acesso";
 import { modality } from "../carga-horaria";
 import { analyzeCertificate } from "../verificacao-ia";
+import { deleteCertificate, persistCertificate, readCertificate } from "../../shared/certificate-storage";
 const uploadDir = process.env.UPLOAD_DIR || "uploads";
 mkdirSync(uploadDir, { recursive: true });
 const upload = multer({ dest: uploadDir, limits: { fileSize: 10 * 1024 * 1024 }, fileFilter: (_req, file, cb) => cb(null, ["application/pdf", "image/png", "image/jpeg", "image/webp"].includes(file.mimetype)) });
@@ -35,7 +34,7 @@ submissionRouter.get("/:id/certificate", async (req, res, next) => {
     const user = currentUser(req);
     const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
     if (!activity || (user.role !== "COORDENADOR" && activity.studentId !== user.id)) return res.status(404).json({ error: "Certificado não encontrado." });
-    const certificate = await readFile(path.resolve(activity.certificatePath));
+    const certificate = await readCertificate(activity.certificatePath);
     const type = certificateMimeType(certificate);
     if (!type) return res.status(415).json({ error: "Formato do certificado não reconhecido." });
     res.set({ "Content-Type": type.mime, "Content-Disposition": `inline; filename="certificado.${type.extension}"`, "X-Content-Type-Options": "nosniff" }).send(certificate);
@@ -48,11 +47,13 @@ submissionRouter.delete("/:id", requireRole("ESTUDANTE"), async (req, res, next)
     if (!activity || activity.studentId !== user.id) return res.status(404).json({ error: "Atividade não encontrada." });
     if (activity.status !== "EM_ANALISE") return res.status(409).json({ error: "Somente atividades pendentes podem ser excluídas." });
     await prisma.activity.delete({ where: { id: activity.id } });
-    await rm(path.resolve(activity.certificatePath), { force: true });
+    await deleteCertificate(activity.certificatePath).catch(error => console.error(JSON.stringify({ component: "storage", event: "certificate_delete_failed", activityId: activity.id, message: error instanceof Error ? error.message : "unknown_error" })));
     res.status(204).end();
   } catch (error) { next(error); }
 });
 submissionRouter.post("/", requireRole("ESTUDANTE"), upload.single("certificate"), async (req, res, next) => {
+  let storedReference: string | undefined;
+  let keepLocalFile = false;
   try {
     const { title, institution, performedAt, modalityId, declaredHours } = req.body;
     const hours = Number(declaredHours);
@@ -60,7 +61,14 @@ submissionRouter.post("/", requireRole("ESTUDANTE"), upload.single("certificate"
     if (!title?.trim() || !institution?.trim() || !performedAt || Number.isNaN(date.getTime()) || !modality(modalityId) || !Number.isFinite(hours) || hours <= 0 || !req.file) return res.status(400).json({ error: "Informe todos os dados e anexe PDF ou imagem (máximo 10 MB)." });
     const suppliedReport = typeof req.body.aiReport === "string" ? req.body.aiReport.slice(0, 5000) : "";
     const report = suppliedReport || (await analyzeCertificate({ title, institution, performedAt, modalityId, declaredHours: hours, filePath: req.file.path, mimeType: req.file.mimetype })).report;
-    const updated = await prisma.activity.create({ data: { studentId: currentUser(req).id, title: title.trim(), institution: institution.trim(), performedAt: date, modalityId, declaredHours: hours, certificatePath: req.file.path, aiReport: report, aiAnalyzedAt: new Date() } });
+    storedReference = await persistCertificate(req.file.path, currentUser(req).id, req.file.mimetype);
+    const updated = await prisma.activity.create({ data: { studentId: currentUser(req).id, title: title.trim(), institution: institution.trim(), performedAt: date, modalityId, declaredHours: hours, certificatePath: storedReference, aiReport: report, aiAnalyzedAt: new Date() } });
+    keepLocalFile = storedReference === req.file.path;
     res.status(201).json(updated);
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (storedReference && storedReference !== req.file?.path) await deleteCertificate(storedReference).catch(() => undefined);
+    next(error);
+  } finally {
+    if (req.file && !keepLocalFile) await rm(req.file.path, { force: true }).catch(() => undefined);
+  }
 });

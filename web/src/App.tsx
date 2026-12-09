@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Activity, BookOpen, Check, ChevronDown, CircleHelp, Clock3, FileCheck2, FileUp, GraduationCap, LayoutDashboard, LogOut, Menu, Plus, Search, Settings2, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
 const API = import.meta.env.VITE_API_URL ?? "";
+async function readApiJson(response: Response): Promise<Record<string, unknown> | null> {
+  const text = await response.text();
+  if (!text.trim()) return null;
+  try { return JSON.parse(text) as Record<string, unknown>; } catch { return null; }
+}
 type Role = "ESTUDANTE" | "COORDENADOR";
 type AuthUser = { id: string; email: string; displayName: string; role: Role };
 type Item = { id: string; studentId: string; title: string; institution: string; performedAt: string; modalityId: string; declaredHours: number; certificatePath: string; status: "EM_ANALISE" | "APROVADA" | "REJEITADA"; aiReport?: string; approvedHours?: number; justification?: string };
@@ -23,17 +28,14 @@ function App() {
     setLoading(true); setError("");
     try {
       const [activitiesResponse, rulesResponse] = await Promise.all([fetch(`${API}/api/activities`, { headers, credentials: "include" }), fetch(`${API}/api/rules`, { credentials: "include" })]);
-      const [activities, rules] = await Promise.all([
-        activitiesResponse.json().catch(() => null),
-        rulesResponse.json().catch(() => null)
-      ]);
+      const [activities, rules] = await Promise.all([readApiJson(activitiesResponse), readApiJson(rulesResponse)]);
       if (!activitiesResponse.ok || !rulesResponse.ok) {
         const failedResponse = !activitiesResponse.ok ? activitiesResponse : rulesResponse;
         const payload = !activitiesResponse.ok ? activities : rules;
         const detail = payload?.details || payload?.error || "A resposta da API não foi válida.";
         throw new Error(`API respondeu HTTP ${failedResponse.status}: ${detail}`);
       }
-      setItems(activities); setRules(rules);
+      setItems(activities as unknown as Item[]); setRules(rules as unknown as RulesData);
     } catch (e) { setError(e instanceof Error ? e.message : "Falha de conexão."); } finally { setLoading(false); }
   }
   async function deleteActivity(item: Item) {
@@ -42,7 +44,7 @@ function App() {
   }
   useEffect(() => {
     fetch(`${API}/api/auth/me`, { credentials: "include" }).then(async response => {
-      if (response.ok) { const payload = await response.json(); setUser(payload.user); }
+      if (response.ok) { const payload = await readApiJson(response); if (payload?.user) setUser(payload.user as AuthUser); }
     }).catch(() => undefined).finally(() => setAuthLoading(false));
   }, []);
   useEffect(() => { if (user) void refresh(); else setLoading(false); }, [user]);
@@ -88,9 +90,10 @@ function LoginPage({ onLogin }: { onLogin: (user: AuthUser) => void }) {
     event.preventDefault(); setBusy(true); setError("");
     try {
       const response = await fetch(`${API}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include", body: JSON.stringify({ email, password }) });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || "Não foi possível entrar.");
-      onLogin(payload.user);
+      const payload = await readApiJson(response);
+      if (!response.ok) throw new Error(typeof payload?.error === "string" ? payload.error : `A API respondeu HTTP ${response.status} sem uma mensagem JSON.`);
+      if (!payload?.user) throw new Error(`A API respondeu HTTP ${response.status}, mas não retornou os dados da sessão.`);
+      onLogin(payload.user as AuthUser);
     } catch (e) { setError(e instanceof Error ? e.message : "Falha de conexão com a API."); }
     finally { setBusy(false); }
   }
@@ -133,7 +136,7 @@ function Modal({ item, rules, role, headers, onClose, onSaved }: { item: Item | 
     for (const name of ["title", "institution", "performedAt", "modalityId", "declaredHours"]) { const field = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null; if (field) data.append(name, field.value); }
     try {
       const response = await fetch(`${API}/api/activities/analyze`, { method: "POST", headers, credentials: "include", body: data });
-      const result = await response.json(); if (!response.ok) throw new Error(result.error || "Falha ao analisar certificado.");
+      const result = await readApiJson(response); if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Falha ao analisar certificado (HTTP ${response.status}).`); if (!result) throw new Error(`A API retornou uma resposta vazia ou inválida (HTTP ${response.status}).`);
       for (const [name, value] of Object.entries({ title: result.title, institution: result.institution, performedAt: result.performedAt, declaredHours: result.declaredHours, modalityId: result.modalityId })) {
         if (value === "" || value === null || value === undefined) continue;
         const field = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null; if (field && !field.value) { const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")?.set; setter?.call(field, String(value)); field.dispatchEvent(new Event("input", { bubbles: true })); field.dispatchEvent(new Event("change", { bubbles: true })); }
@@ -147,7 +150,7 @@ function Modal({ item, rules, role, headers, onClose, onSaved }: { item: Item | 
     try { let response: Response;
       if (isNew) { const data = new FormData(form); if (aiReport) data.set("aiReport", aiReport); response = await fetch(`${API}/api/activities`, { method: "POST", headers, credentials: "include", body: data }); }
       else { response = await fetch(`${API}/api/reviews/${item.id}`, { method: "PATCH", headers: { ...headers, "Content-Type": "application/json" }, credentials: "include", body: JSON.stringify({ decision, approvedHours: Number(hours), justification }) }); }
-      const payload = await response.json(); if (!response.ok) throw new Error(payload.error || "Não foi possível salvar."); await onSaved(); onClose();
+      const payload = await readApiJson(response); if (!response.ok) throw new Error(typeof payload?.error === "string" ? payload.error : `Não foi possível salvar (HTTP ${response.status}).`); await onSaved(); onClose();
     } catch (e) { setError(e instanceof Error ? e.message : "Falha ao salvar."); } finally { setBusy(false); }
   }
   return <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}><section className="modal"><div className="modal-head"><div><div className="eyebrow">{isNew ? "NOVA SUBMISSÃO" : role === "COORDENADOR" && item.status === "EM_ANALISE" ? "AVALIAÇÃO DE ATIVIDADE" : "DETALHES DA ATIVIDADE"}</div><h2>{isNew ? "Cadastrar atividade" : item.title}</h2></div><button className="icon-btn" onClick={onClose} aria-label="Fechar"><X size={19}/></button></div>

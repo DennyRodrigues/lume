@@ -10,7 +10,8 @@
     "dev:web": "npm --workspace web run dev",
     "build": "npm --workspace server run build && npm --workspace web run build",
     "db:deploy": "prisma db push --schema server/prisma/schema.prisma",
-    "db:generate": "npm --workspace server run db:generate"
+    "db:generate": "npm --workspace server run db:generate",
+    "check:storage": "node --env-file=.env --import tsx scripts/check-supabase-storage.ts"
   },
   "devDependencies": { "concurrently": "^9.1.2", "typescript": "^5.7.3" }
 }

@@ -1,5 +1,6 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import path from "node:path";
 import { prisma } from "../../shared/database";
 
 export type UserRole = "ESTUDANTE" | "COORDENADOR";
@@ -89,18 +90,36 @@ export async function ensureDemoAccounts() {
     { email: process.env.DEMO_STUDENT_EMAIL || "estudante@lume.test", displayName: "Estudante de teste", role: "ESTUDANTE" as const, password: process.env.DEMO_STUDENT_PASSWORD || "EstudanteDemo2026!" },
     { email: process.env.DEMO_COORDINATOR_EMAIL || "coordenacao@lume.test", displayName: "Coordenação de teste", role: "COORDENADOR" as const, password: process.env.DEMO_COORDINATOR_PASSWORD || "CoordenacaoDemo2026!" },
     { email: process.env.DEMO_STUDENT_2_EMAIL || "estudante2@lume.test", displayName: "Estudante de teste 2", role: "ESTUDANTE" as const, password: process.env.DEMO_STUDENT_2_PASSWORD || "EstudanteDemo2#2026" },
-    { email: process.env.DEMO_COORDINATOR_2_EMAIL || "coordenacao2@lume.test", displayName: "Coordenação de teste 2", role: "COORDENADOR" as const, password: process.env.DEMO_COORDINATOR_2_PASSWORD || "CoordenacaoDemo2#2026" }
+    { email: process.env.DEMO_COORDINATOR_2_EMAIL || "coordenacao2@lume.test", displayName: "Coordenação de teste 2", role: "COORDENADOR" as const, password: process.env.DEMO_COORDINATOR_2_PASSWORD || "CoordenacaoDemo2#2026" },
+    { email: process.env.DEMO_STUDENT_3_EMAIL || "estudante3@lume.test", displayName: "Estudante de teste 3", role: "ESTUDANTE" as const, password: process.env.DEMO_STUDENT_3_PASSWORD || "EstudanteDemo3#2026" }
   ];
+  const demoUsers = new Map<string, { id: string; role: UserRole }>();
   for (const account of accounts) {
     const user = await prisma.user.upsert({
       where: { email: account.email.toLowerCase() },
       create: { email: account.email.toLowerCase(), displayName: account.displayName, role: account.role, passwordHash: passwordHash(account.password) },
       update: { displayName: account.displayName, role: account.role, passwordHash: passwordHash(account.password), active: true }
     });
+    demoUsers.set(account.email.toLowerCase(), user);
     if (account.role === "ESTUDANTE") await prisma.activity.updateMany({ where: { studentId: "estudante-demo" }, data: { studentId: user.id } });
     if (account.role === "COORDENADOR") await prisma.activity.updateMany({ where: { reviewedBy: "coordenacao-demo" }, data: { reviewedBy: user.id } });
   }
-  console.info("Duas contas locais de teste foram provisionadas (estudante e coordenação).");
+  const student1 = demoUsers.get((process.env.DEMO_STUDENT_EMAIL || "estudante@lume.test").toLowerCase())!;
+  const student2 = demoUsers.get((process.env.DEMO_STUDENT_2_EMAIL || "estudante2@lume.test").toLowerCase())!;
+  const samples = [
+    { id: "demo-student-1-week-computing", studentId: student1.id, title: "Semana de Computação", institution: "Universidade Federal do Amapá - UNIFAP", performedAt: new Date("2025-11-18T12:00:00.000Z"), modalityId: "eventos-ouvinte", declaredHours: 20, certificatePath: "certificado-semana-computacao.pdf" },
+    { id: "demo-student-1-cloud-course", studentId: student1.id, title: "Fundamentos de Computação em Nuvem", institution: "Instituto Norte de Tecnologia", performedAt: new Date("2025-03-07T12:00:00.000Z"), modalityId: "programas-projetos", declaredHours: 32, certificatePath: "certificado-curso-nuvem.pdf" },
+    { id: "demo-student-2-systems-congress", studentId: student2.id, title: "Congresso de Sistemas e Computação", institution: "Sociedade de Tecnologia do Norte", performedAt: new Date("2024-09-12T12:00:00.000Z"), modalityId: "eventos-ouvinte", declaredHours: 8, certificatePath: "certificado-congresso-sistemas.pdf" },
+    { id: "demo-student-2-security-talk", studentId: student2.id, title: "Palestra sobre Segurança da Informação", institution: "Centro de Estudos em Tecnologia", performedAt: new Date("2023-06-05T12:00:00.000Z"), modalityId: "palestrante", declaredHours: 2, certificatePath: "certificado-palestra-seguranca.pdf" }
+  ];
+  for (const sample of samples) {
+    await prisma.activity.upsert({
+      where: { id: sample.id },
+      create: { ...sample, certificatePath: path.resolve(__dirname, "../../../../docs/certificados", sample.certificatePath), status: "EM_ANALISE", aiReport: "Certificado de demonstração. A coordenação deve conferir o documento e registrar sua decisão." },
+      update: {}
+    });
+  }
+  console.info("Cinco contas locais de teste e quatro submissões de demonstração foram provisionadas.");
 }
 
 authRouter.post("/login", async (req, res, next) => {
