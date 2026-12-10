@@ -139,6 +139,26 @@ authRouter.post("/login", async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+authRouter.post("/register", async (req, res, next) => {
+  try {
+    const displayName = typeof req.body?.displayName === "string" ? req.body.displayName.trim().replace(/\s+/g, " ").slice(0, 80) : "";
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase().slice(0, 254) : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (displayName.length < 2) return res.status(400).json({ error: "Informe seu nome (pelo menos 2 caracteres)." });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: "Informe um e-mail válido." });
+    if (password.length < 8 || password.length > 200) return res.status(400).json({ error: "A senha deve ter entre 8 e 200 caracteres." });
+    const existingUser = await prisma.user.findUnique({ where: { email } });
+    if (existingUser) return res.status(409).json({ error: "Este e-mail já possui uma conta. Entre ou use outro e-mail." });
+    const user = await prisma.user.create({ data: { email, displayName, role: "ESTUDANTE", passwordHash: passwordHash(password) } });
+    const sessionUser = publicUser(user);
+    setSessionCookie(res, sessionUser);
+    return res.status(201).json({ user: sessionUser });
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") return res.status(409).json({ error: "Este e-mail já possui uma conta. Entre ou use outro e-mail." });
+    return next(error);
+  }
+});
+
 authRouter.post("/logout", (_req, res) => { clearSessionCookie(res); res.status(204).end(); });
 authRouter.get("/me", authenticate, (req, res) => res.json({ user: (req as AuthenticatedRequest).user }));
 

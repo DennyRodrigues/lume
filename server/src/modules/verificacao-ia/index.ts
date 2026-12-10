@@ -1,8 +1,9 @@
 import { GoogleGenAI } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { extractCertificatePdf } from "./pdf-local";
+import { MODALITIES, REQUIRED_HOURS } from "../carga-horaria";
 
-type Input = { title?: string; institution?: string; performedAt?: string; modalityId?: string; declaredHours?: number; filePath: string; mimeType: string; signal?: AbortSignal };
+type Input = { title?: string; institution?: string; performedAt?: string; modalityId?: string; declaredHours?: number; entryYear?: number; observations?: string; filePath: string; mimeType: string; signal?: AbortSignal };
 export type CertificateExtraction = { title: string; institution: string; performedAt: string; declaredHours: number | null; modalityId: string; report: string };
 const modalityIds = ["programas-projetos", "anais-eventos", "revista-cientifica", "livro-capitulo", "publicacao-nao-cientifica", "palestrante", "eventos-ouvinte", "estagio", "defesas", "representacao", "outras"];
 const GEMINI_REQUEST_TIMEOUT_MS = 120_000;
@@ -14,9 +15,10 @@ const extractionSchema = {
     institution: { type: "string" },
     performedAt: { type: "string" },
     declaredHours: { anyOf: [{ type: "number" }, { type: "null" }] },
-    modalityId: { type: "string", enum: [...modalityIds, ""] }
+    modalityId: { type: "string", enum: [...modalityIds, ""] },
+    observations: { type: "string" }
   },
-  required: ["title", "institution", "performedAt", "declaredHours", "modalityId"],
+  required: ["title", "institution", "performedAt", "declaredHours", "modalityId", "observations"],
   additionalProperties: false
 };
 
@@ -28,7 +30,7 @@ function emptyExtraction(report: string): CertificateExtraction {
   return { title: "", institution: "", performedAt: "", declaredHours: null, modalityId: "", report };
 }
 
-function parseExtraction(content: string): Omit<CertificateExtraction, "report"> {
+function parseExtraction(content: string): Omit<CertificateExtraction, "report"> & { observations: string } {
   const json = content.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   const parsed = JSON.parse(json) as Record<string, unknown>;
   return {
@@ -36,8 +38,32 @@ function parseExtraction(content: string): Omit<CertificateExtraction, "report">
     institution: typeof parsed.institution === "string" ? parsed.institution.slice(0, 180) : "",
     performedAt: typeof parsed.performedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.performedAt) ? parsed.performedAt : "",
     declaredHours: typeof parsed.declaredHours === "number" && Number.isFinite(parsed.declaredHours) && parsed.declaredHours > 0 ? parsed.declaredHours : null,
-    modalityId: typeof parsed.modalityId === "string" && modalityIds.includes(parsed.modalityId) ? parsed.modalityId : ""
+    modalityId: typeof parsed.modalityId === "string" && modalityIds.includes(parsed.modalityId) ? parsed.modalityId : "",
+    observations: typeof parsed.observations === "string" ? parsed.observations.slice(0, 3000) : ""
   };
+}
+
+export function buildRuleObservations(fields: { performedAt: string; modalityId: string; declaredHours: number | null; entryYear?: number }, studentNotes?: string) {
+  const alerts: string[] = [];
+  if (!fields.performedAt) alerts.push("Não foi possível confirmar a data de realização no certificado; confira manualmente.");
+  else if (fields.entryYear && Number(fields.performedAt.slice(0, 4)) < fields.entryYear) alerts.push(`Possível não enquadramento: a atividade ocorreu antes do ingresso informado no curso (${fields.entryYear}).`);
+  if (!fields.entryYear) alerts.push("Informe/confirme o ano de ingresso do estudante para validar o período da atividade.");
+  const rule = MODALITIES.find(item => item.id === fields.modalityId);
+  if (!rule) alerts.push("Não foi possível confirmar uma modalidade prevista nas regras da plataforma.");
+  else {
+    if (rule.hoursPerParticipation && fields.declaredHours !== null && fields.declaredHours > rule.hoursPerParticipation)
+      alerts.push(`Confira a carga horária: a referência de “${rule.name}” indica ${rule.hoursPerParticipation}h por participação.`);
+    if (rule.maxHours && fields.declaredHours !== null && fields.declaredHours > rule.maxHours)
+      alerts.push(`A carga declarada excede o limite acumulado de ${rule.maxHours}h para “${rule.name}”.`);
+    if (rule.note) alerts.push(`Atenção à regra de “${rule.name}”: ${rule.note}`);
+  }
+  const sections = [fields.entryYear ? `Ano de ingresso informado: ${fields.entryYear}.` : "", studentNotes?.trim() ? `Observações informadas pelo estudante: ${studentNotes.trim().slice(0, 1000)}` : "", alerts.length ? `Pontos para conferência: ${alerts.join(" ")}` : ""].filter(Boolean);
+  return sections.join("\n");
+}
+
+function assessmentPrompt(input: Input, documentText: string) {
+  const rules = MODALITIES.map(rule => ({ modalityId: rule.id, name: rule.name, hoursPerParticipation: rule.hoursPerParticipation ?? null, maxHours: rule.maxHours ?? null, note: rule.note ?? null }));
+  return `Extraia os dados e avalie se o certificado parece se enquadrar nas regras abaixo. Responda somente JSON com title, institution, performedAt (YYYY-MM-DD), declaredHours (número ou null), modalityId (um dos ids permitidos ou string vazia) e observations (observações objetivas para a coordenação). Considere apenas evidências no certificado; nunca invente dados. Verifique especialmente se a atividade ocorreu no ano de ingresso informado pelo estudante ou depois dele, modalidade compatível, carga horária e requisitos/limites das regras. O regulamento de atividades complementares da UNIFAP considera atividades a partir do ingresso no curso; o ano informado é ${input.entryYear ?? "desconhecido"}. Não aprove nem rejeite: a decisão cabe à coordenação. Observações fornecidas pelo estudante são contexto, não prova: ${JSON.stringify(input.observations?.slice(0, 1000) || "")}. Campos preenchidos no formulário: ${JSON.stringify({ title: input.title, institution: input.institution, performedAt: input.performedAt, modalityId: input.modalityId, declaredHours: input.declaredHours })}. Carga total exigida: ${REQUIRED_HOURS}h. Regras de modalidade: ${JSON.stringify(rules)}. IDs permitidos: ${modalityIds.join(", ")}. Texto do certificado: ${documentText.slice(0, 24000)}`;
 }
 
 function isGeminiUrl(url: string) {
@@ -121,7 +147,7 @@ async function generateGeminiJson(model: string, apiKey: string, prompt: string,
 }
 
 function extractionPrompt(input: Input, documentText: string) {
-  return `Extraia title, institution, performedAt no formato YYYY-MM-DD, declaredHours como número ou null, e modalityId. modalityId permitido: ${modalityIds.join(", ")}. Se não houver evidência clara, use string vazia e null. Contexto já preenchido: ${JSON.stringify({ title: input.title, institution: input.institution, performedAt: input.performedAt, declaredHours: input.declaredHours })}\nTexto do certificado:\n${documentText.slice(0, 24000)}`;
+  return assessmentPrompt(input, documentText);
 }
 
 async function requestCompatibleModel(url: string, apiKey: string, model: string, prompt: string, image?: { mimeType: string; data: string }, signal?: AbortSignal) {
@@ -169,7 +195,7 @@ async function analyzePdfWithProvider(text: string, input: Input): Promise<Certi
       : await requestCompatibleModel(AI_API_URL, AI_API_KEY || "", AI_MODEL, prompt, undefined, input.signal);
     const fields = parseExtraction(content);
     log("provider_request_succeeded", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", model: AI_MODEL, extractedFields: Object.keys(fields).filter(key => fields[key as keyof typeof fields] !== "" && fields[key as keyof typeof fields] !== null) });
-    return { ...fields, report: `Campos complementados pelo provedor configurado (${ollama ? "modelo local" : "modelo externo"}) após a extração local. Revise as sugestões antes de enviar.` };
+    return { ...fields, report: fields.observations || "A IA não identificou alertas específicos. Confira o certificado e as regras antes de enviar." };
   } catch (error) {
     log("provider_request_error", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", model: AI_MODEL, status: errorStatus(error), errorName: error instanceof Error ? error.name : "UnknownError", ...(!gemini ? { message: error instanceof Error ? error.message : "unknown_error" } : {}) });
     return null;
@@ -180,7 +206,11 @@ export async function analyzeCertificate(input: Input): Promise<CertificateExtra
   const { AI_API_URL, AI_API_KEY, AI_MODEL } = process.env;
   if (!AI_API_URL || !AI_API_KEY || !AI_MODEL) {
     log("skipped", { reason: "missing_configuration" });
-    if (input.mimeType !== "application/pdf") return emptyExtraction("Análise automática indisponível. Conferência manual do certificado necessária.");
+    if (input.mimeType !== "application/pdf") {
+      const fallback = emptyExtraction("Análise automática indisponível. Conferência manual do certificado necessária.");
+      fallback.report = [fallback.report, buildRuleObservations({ performedAt: input.performedAt || "", modalityId: input.modalityId || "", declaredHours: input.declaredHours ?? null, entryYear: input.entryYear }, input.observations)].filter(Boolean).join("\n");
+      return fallback;
+    }
   }
 
   try {
@@ -191,24 +221,31 @@ export async function analyzeCertificate(input: Input): Promise<CertificateExtra
       const { text, ...localResult } = result;
       const requiredFieldsFound = Boolean(localResult.title && localResult.institution && localResult.performedAt && localResult.declaredHours !== null && localResult.modalityId);
       log("pdf_local_assessment", { requiredFieldsFound, textCharacters: text.length, fallbackConfigured: Boolean(AI_API_URL && AI_API_KEY && AI_MODEL) });
-      if (requiredFieldsFound || !text.trim() || !AI_API_URL || !AI_MODEL || !AI_API_KEY) return localResult;
+      if (!text.trim() || !AI_API_URL || !AI_MODEL || !AI_API_KEY) {
+        const observations = buildRuleObservations({ ...localResult, entryYear: input.entryYear }, input.observations);
+        return { ...localResult, report: [localResult.report, observations].filter(Boolean).join("\n") };
+      }
       const aiResult = await analyzePdfWithProvider(text, input);
-      if (!aiResult) return localResult;
-      return {
+      if (!aiResult) {
+        const observations = buildRuleObservations({ ...localResult, entryYear: input.entryYear }, input.observations);
+        return { ...localResult, report: [localResult.report, observations].filter(Boolean).join("\n") };
+      }
+      const finalFields = {
         title: aiResult.title || localResult.title,
         institution: aiResult.institution || localResult.institution,
         performedAt: aiResult.performedAt || localResult.performedAt,
         declaredHours: aiResult.declaredHours ?? localResult.declaredHours,
-        modalityId: aiResult.modalityId || localResult.modalityId,
-        report: aiResult.report
+        modalityId: aiResult.modalityId || localResult.modalityId
+      };
+      return {
+        ...finalFields,
+        report: [aiResult.report, buildRuleObservations({ ...finalFields, entryYear: input.entryYear }, input.observations)].filter(Boolean).join("\n")
       };
     }
 
     const gemini = isGeminiUrl(AI_API_URL!);
     const ollama = new URL(AI_API_URL!).pathname.endsWith("/api/chat");
-    const modalities = modalityIds;
-    const context = { fieldsAlreadyEntered: { title: input.title, institution: input.institution, performedAt: input.performedAt, declaredHours: input.declaredHours }, allowedModalityIds: modalities };
-    const prompt = `Extraia do certificado os dados solicitados. Responda SOMENTE JSON com title, institution, performedAt (YYYY-MM-DD), declaredHours (número ou null) e modalityId. Não invente campos ausentes. modalityId permitido: ${modalities.join(", ")}. Contexto: ${JSON.stringify(context)}`;
+    const prompt = assessmentPrompt(input, "O certificado está anexado à solicitação; use-o como fonte das evidências.");
     const started = Date.now();
     log("request_started", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", endpoint: publicEndpoint(AI_API_URL!), model: AI_MODEL, mimeType: input.mimeType, bytes: bytes.byteLength });
     const raw = gemini
@@ -221,7 +258,7 @@ export async function analyzeCertificate(input: Input): Promise<CertificateExtra
     if (input.institution && extracted.institution && input.institution.trim().toLowerCase() !== extracted.institution.trim().toLowerCase()) differences.push("instituição");
     if (input.performedAt && extracted.performedAt && input.performedAt !== extracted.performedAt) differences.push("data");
     if (input.declaredHours && extracted.declaredHours && input.declaredHours !== extracted.declaredHours) differences.push("carga horária");
-    const report = `Dados sugeridos a partir do certificado. Confira antes de enviar.${differences.length ? ` Divergências em relação ao formulário: ${differences.join(", ")}.` : " Nenhuma divergência encontrada nos campos comparáveis."}`;
+    const report = [extracted.observations, differences.length ? `Divergências com o formulário: ${differences.join(", ")}.` : "", buildRuleObservations({ ...extracted, entryYear: input.entryYear }, input.observations)].filter(Boolean).join("\n") || "A IA não identificou alertas específicos. Confira o certificado e as regras antes de enviar.";
     log("request_succeeded", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", status: 200, durationMs, extractedFields: Object.keys(extracted).filter(key => extracted[key as keyof typeof extracted] !== "" && extracted[key as keyof typeof extracted] !== null), differences: differences.length });
     return { ...extracted, report };
   } catch (error) {
@@ -229,8 +266,10 @@ export async function analyzeCertificate(input: Input): Promise<CertificateExtra
     const reason = error instanceof Error ? error.message : "unknown_error";
     const gemini = AI_API_URL ? isGeminiUrl(AI_API_URL) : false;
     log("analysis_error", { mimeType: input.mimeType, provider: gemini ? "gemini_sdk" : undefined, status, errorName: error instanceof Error ? error.name : "UnknownError", ...(!gemini ? { message: reason } : {}) });
-    return emptyExtraction(status ? `Análise automática falhou (HTTP ${status}). Confira manualmente o certificado.` : input.mimeType === "application/pdf"
+    const fallback = emptyExtraction(status ? `Análise automática falhou (HTTP ${status}). Confira manualmente o certificado.` : input.mimeType === "application/pdf"
       ? "Não foi possível ler este PDF. Tente abrir e salvar novamente como PDF com texto selecionável, ou preencha os campos manualmente."
       : "Não foi possível analisar a imagem automaticamente. Confira manualmente.");
+    fallback.report = [fallback.report, buildRuleObservations({ performedAt: input.performedAt || "", modalityId: input.modalityId || "", declaredHours: input.declaredHours ?? null, entryYear: input.entryYear }, input.observations)].filter(Boolean).join("\n");
+    return fallback;
   }
 }
