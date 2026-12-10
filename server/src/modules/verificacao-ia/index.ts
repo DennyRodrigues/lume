@@ -2,7 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { extractCertificatePdf } from "./pdf-local";
 
-type Input = { title?: string; institution?: string; performedAt?: string; modalityId?: string; declaredHours?: number; filePath: string; mimeType: string };
+type Input = { title?: string; institution?: string; performedAt?: string; modalityId?: string; declaredHours?: number; filePath: string; mimeType: string; signal?: AbortSignal };
 export type CertificateExtraction = { title: string; institution: string; performedAt: string; declaredHours: number | null; modalityId: string; report: string };
 const modalityIds = ["programas-projetos", "anais-eventos", "revista-cientifica", "livro-capitulo", "publicacao-nao-cientifica", "palestrante", "eventos-ouvinte", "estagio", "defesas", "representacao", "outras"];
 const GEMINI_REQUEST_TIMEOUT_MS = 120_000;
@@ -54,7 +54,7 @@ function errorStatus(error: unknown) {
   return undefined;
 }
 
-async function generateGeminiJson(model: string, apiKey: string, prompt: string, attachment?: { mimeType: string; data: string }) {
+async function generateGeminiJson(model: string, apiKey: string, prompt: string, attachment?: { mimeType: string; data: string }, signal?: AbortSignal) {
   if (!apiKey) throw new Error("AI_API_KEY ausente para o Gemini.");
   const ai = new GoogleGenAI({ apiKey });
   const startedAt = Date.now();
@@ -71,6 +71,7 @@ async function generateGeminiJson(model: string, apiKey: string, prompt: string,
     try {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw Object.assign(new Error("Gemini request timed out"), { status: 504 });
+      const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]) : AbortSignal.timeout(remainingMs);
       const response = await ai.interactions.create({
         model,
         system_instruction: systemInstruction,
@@ -79,7 +80,7 @@ async function generateGeminiJson(model: string, apiKey: string, prompt: string,
           ...(attachment ? [{ type: attachment.mimeType === "application/pdf" ? "document" as const : "image" as const, data: attachment.data, mime_type: attachment.mimeType }] : [])
         ],
         response_format: { type: "text", mime_type: "application/json", schema: extractionSchema }
-      }, { timeout_ms: remainingMs });
+      }, { timeout_ms: remainingMs, signal: requestSignal });
       if (!response.output_text?.trim()) throw new Error("Gemini retornou uma resposta vazia.");
       log("gemini_sdk_request_succeeded", {
         status: 200,
@@ -91,6 +92,7 @@ async function generateGeminiJson(model: string, apiKey: string, prompt: string,
       });
       return response.output_text.trim();
     } catch (error) {
+      if (signal?.aborted) throw error;
       const status = errorStatus(error);
       if (Date.now() >= deadline) {
         log("gemini_sdk_request_timeout", { model, inputMode, timeoutMs: GEMINI_REQUEST_TIMEOUT_MS, durationMs: Date.now() - startedAt, attempt: attempt + 1 });
@@ -122,7 +124,7 @@ function extractionPrompt(input: Input, documentText: string) {
   return `Extraia title, institution, performedAt no formato YYYY-MM-DD, declaredHours como número ou null, e modalityId. modalityId permitido: ${modalityIds.join(", ")}. Se não houver evidência clara, use string vazia e null. Contexto já preenchido: ${JSON.stringify({ title: input.title, institution: input.institution, performedAt: input.performedAt, declaredHours: input.declaredHours })}\nTexto do certificado:\n${documentText.slice(0, 24000)}`;
 }
 
-async function requestCompatibleModel(url: string, apiKey: string, model: string, prompt: string, image?: { mimeType: string; data: string }) {
+async function requestCompatibleModel(url: string, apiKey: string, model: string, prompt: string, image?: { mimeType: string; data: string }, signal?: AbortSignal) {
   const isOllama = new URL(url).pathname.endsWith("/api/chat");
   const body = isOllama
     ? { model, stream: false, format: extractionSchema, messages: [
@@ -138,7 +140,7 @@ async function requestCompatibleModel(url: string, apiKey: string, model: string
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey || "ollama"}` },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000)
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000)
     });
     if (response.status === 503 && attempt < 2) {
       const delayMs = 1000 * 2 ** attempt;
@@ -163,8 +165,8 @@ async function analyzePdfWithProvider(text: string, input: Input): Promise<Certi
   try {
     const prompt = extractionPrompt(input, text);
     const content = gemini
-      ? await generateGeminiJson(AI_MODEL, AI_API_KEY || "", prompt)
-      : await requestCompatibleModel(AI_API_URL, AI_API_KEY || "", AI_MODEL, prompt);
+      ? await generateGeminiJson(AI_MODEL, AI_API_KEY || "", prompt, undefined, input.signal)
+      : await requestCompatibleModel(AI_API_URL, AI_API_KEY || "", AI_MODEL, prompt, undefined, input.signal);
     const fields = parseExtraction(content);
     log("provider_request_succeeded", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", model: AI_MODEL, extractedFields: Object.keys(fields).filter(key => fields[key as keyof typeof fields] !== "" && fields[key as keyof typeof fields] !== null) });
     return { ...fields, report: `Campos complementados pelo provedor configurado (${ollama ? "modelo local" : "modelo externo"}) após a extração local. Revise as sugestões antes de enviar.` };
@@ -210,8 +212,8 @@ export async function analyzeCertificate(input: Input): Promise<CertificateExtra
     const started = Date.now();
     log("request_started", { provider: gemini ? "gemini_sdk" : ollama ? "ollama" : "openai_compatible", endpoint: publicEndpoint(AI_API_URL!), model: AI_MODEL, mimeType: input.mimeType, bytes: bytes.byteLength });
     const raw = gemini
-      ? await generateGeminiJson(AI_MODEL!, AI_API_KEY!, prompt, { mimeType: input.mimeType, data: bytes.toString("base64") })
-      : await requestCompatibleModel(AI_API_URL!, AI_API_KEY || "", AI_MODEL!, prompt, input.mimeType.startsWith("image/") ? { mimeType: input.mimeType, data: bytes.toString("base64") } : undefined);
+      ? await generateGeminiJson(AI_MODEL!, AI_API_KEY!, prompt, { mimeType: input.mimeType, data: bytes.toString("base64") }, input.signal)
+      : await requestCompatibleModel(AI_API_URL!, AI_API_KEY || "", AI_MODEL!, prompt, input.mimeType.startsWith("image/") ? { mimeType: input.mimeType, data: bytes.toString("base64") } : undefined, input.signal);
     const durationMs = Date.now() - started;
     const extracted = parseExtraction(raw);
     const differences: string[] = [];

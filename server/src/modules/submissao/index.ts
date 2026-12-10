@@ -20,12 +20,14 @@ function certificateMimeType(bytes: Buffer): { mime: string; extension: string }
 export const submissionRouter = Router();
 submissionRouter.get("/", (req, res, next) => { const user = currentUser(req); prisma.activity.findMany({ where: user.role === "COORDENADOR" ? {} : { studentId: user.id }, orderBy: { createdAt: "desc" } }).then(rows => res.json(rows)).catch(next); });
 submissionRouter.post("/analyze", requireRole("ESTUDANTE"), upload.single("certificate"), async (req, res, next) => {
+  const controller = new AbortController();
+  req.on("aborted", () => controller.abort());
   try {
     if (!req.file) return res.status(400).json({ error: "Anexe um PDF ou imagem válido (máximo 10 MB)." });
     console.info(JSON.stringify({ component: "submission", event: "certificate_received", mimeType: req.file.mimetype, bytes: req.file.size }));
-    const result = await analyzeCertificate({ title: req.body.title, institution: req.body.institution, performedAt: req.body.performedAt, modalityId: req.body.modalityId, declaredHours: Number(req.body.declaredHours) || undefined, filePath: req.file.path, mimeType: req.file.mimetype });
+    const result = await analyzeCertificate({ title: req.body.title, institution: req.body.institution, performedAt: req.body.performedAt, modalityId: req.body.modalityId, declaredHours: Number(req.body.declaredHours) || undefined, filePath: req.file.path, mimeType: req.file.mimetype, signal: controller.signal });
     console.info(JSON.stringify({ component: "submission", event: "certificate_analysis_finished", mimeType: req.file.mimetype, extractedFields: ["title", "institution", "performedAt", "declaredHours", "modalityId"].filter(field => result[field as keyof typeof result] !== "" && result[field as keyof typeof result] !== null), report: result.report }));
-    res.json(result);
+    if (!req.aborted) res.json(result);
   } catch (error) { next(error); }
   finally { if (req.file) await rm(req.file.path, { force: true }).catch(() => undefined); }
 });
@@ -61,7 +63,10 @@ submissionRouter.post("/", requireRole("ESTUDANTE"), upload.single("certificate"
     const date = new Date(performedAt);
     if (!title?.trim() || !institution?.trim() || !performedAt || Number.isNaN(date.getTime()) || !modality(modalityId) || !Number.isFinite(hours) || hours <= 0 || !req.file) return res.status(400).json({ error: "Informe todos os dados e anexe PDF ou imagem (máximo 10 MB)." });
     const suppliedReport = typeof req.body.aiReport === "string" ? req.body.aiReport.slice(0, 5000) : "";
-    const report = suppliedReport || (await analyzeCertificate({ title, institution, performedAt, modalityId, declaredHours: hours, filePath: req.file.path, mimeType: req.file.mimetype })).report;
+    const skipAiAnalysis = req.body.skipAiAnalysis === "true";
+    const report = suppliedReport || (skipAiAnalysis
+      ? "Análise automática cancelada pelo estudante. Certificado para conferência manual da coordenação."
+      : (await analyzeCertificate({ title, institution, performedAt, modalityId, declaredHours: hours, filePath: req.file.path, mimeType: req.file.mimetype })).report);
     storedReference = await persistCertificate(req.file.path, currentUser(req).id, req.file.mimetype);
     const updated = await prisma.activity.create({ data: { studentId: currentUser(req).id, title: title.trim(), institution: institution.trim(), performedAt: date, modalityId, declaredHours: hours, certificatePath: storedReference, aiReport: report, aiAnalyzedAt: new Date() } });
     keepLocalFile = storedReference === req.file.path;
